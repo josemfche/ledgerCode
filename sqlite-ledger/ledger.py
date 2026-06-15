@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 GENESIS_HASH = "0" * 64
@@ -61,6 +62,36 @@ class Hold:
     metadata: dict[str, Any] | None
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class AccountJournalLine:
+    seq: int
+    tx_id: int
+    description: str
+    side: str
+    amount_cents: int
+    entry_hash: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class AccountJournalPage:
+    lines: list[AccountJournalLine]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class TrialBalanceEntry:
+    name: str
+    account_type: str
+    balance_cents: int
+
+
+@dataclass(frozen=True)
+class TrialBalanceReport:
+    entries: list[TrialBalanceEntry]
+    total_cents: int
 
 
 class PostRequest(NamedTuple):
@@ -969,6 +1000,199 @@ class Ledger:
     def available_balance(self, account_name: str) -> int:
         account_id = self._account_id_by_name(account_name)
         return self.balance(account_name) - self._pending_hold_total(account_id)
+
+    @staticmethod
+    def _encode_cursor(seq: int) -> str:
+        return base64.urlsafe_b64encode(str(seq).encode()).decode().rstrip("=")
+
+    @staticmethod
+    def _decode_cursor(cursor: str) -> int:
+        padding = "=" * (-len(cursor) % 4)
+        return int(base64.urlsafe_b64decode(cursor + padding).decode())
+
+    def balance_at(self, account_name: str, *, as_of_seq: int | None = None) -> int:
+        """Point-in-time balance from journal replay up to as_of_seq (inclusive)."""
+        if as_of_seq is not None and as_of_seq < 0:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "as_of_seq must be non-negative",
+                details={"as_of_seq": as_of_seq},
+            )
+
+        if as_of_seq is None:
+            return self.balance_from_journal(account_name)
+
+        row = self.conn.execute(
+            """
+            SELECT
+              COALESCE(SUM(
+                CASE
+                  WHEN j.side = 'debit' THEN j.amount_cents
+                  ELSE -j.amount_cents
+                END
+              ), 0) AS balance_cents
+            FROM accounts a
+            LEFT JOIN journal_entries j
+              ON j.account_id = a.id AND j.seq <= ?
+            WHERE a.name = ?
+            GROUP BY a.id, a.name
+            """,
+            (as_of_seq, account_name),
+        ).fetchone()
+
+        if row is None:
+            raise LedgerError(
+                "UNKNOWN_ACCOUNT",
+                f"unknown account: {account_name}",
+                details={"account": account_name},
+            )
+
+        return int(row["balance_cents"])
+
+    def journal_for_account(
+        self,
+        account_name: str,
+        *,
+        limit: int = 50,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
+        cursor: str | None = None,
+    ) -> AccountJournalPage:
+        """Paginated journal lines for one account."""
+        if limit <= 0:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "limit must be positive",
+                details={"limit": limit},
+            )
+
+        if cursor is not None:
+            if after_seq is not None:
+                raise LedgerError(
+                    "INVALID_REQUEST",
+                    "use either cursor or after_seq, not both",
+                )
+            after_seq = self._decode_cursor(cursor)
+
+        if after_seq is not None and after_seq < 0:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "after_seq must be non-negative",
+                details={"after_seq": after_seq},
+            )
+        if before_seq is not None and before_seq < 0:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "before_seq must be non-negative",
+                details={"before_seq": before_seq},
+            )
+
+        account_id = self._account_id_by_name(account_name)
+        conditions = ["j.account_id = ?"]
+        params: list[Any] = [account_id]
+
+        if after_seq is not None:
+            conditions.append("j.seq > ?")
+            params.append(after_seq)
+        if before_seq is not None:
+            conditions.append("j.seq < ?")
+            params.append(before_seq)
+
+        params.append(limit + 1)
+        where_clause = " AND ".join(conditions)
+        rows = self.conn.execute(
+            f"""
+            SELECT
+              j.seq,
+              t.id AS tx_id,
+              t.description,
+              j.side,
+              j.amount_cents,
+              j.entry_hash,
+              j.created_at
+            FROM journal_entries j
+            JOIN transactions t ON t.id = j.transaction_id
+            WHERE {where_clause}
+            ORDER BY j.seq ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        lines = [
+            AccountJournalLine(
+                seq=int(row["seq"]),
+                tx_id=int(row["tx_id"]),
+                description=str(row["description"]),
+                side=str(row["side"]),
+                amount_cents=int(row["amount_cents"]),
+                entry_hash=str(row["entry_hash"]),
+                created_at=str(row["created_at"]),
+            )
+            for row in page_rows
+        ]
+        next_cursor = (
+            self._encode_cursor(lines[-1].seq) if has_more and lines else None
+        )
+        return AccountJournalPage(lines=lines, next_cursor=next_cursor)
+
+    def trial_balance(self) -> TrialBalanceReport:
+        """All account balances; total_cents should be zero in a closed ledger."""
+        rows = self.conn.execute(
+            """
+            SELECT a.name, a.account_type, b.balance_cents
+            FROM accounts a
+            JOIN account_balances b ON b.account_id = a.id
+            ORDER BY a.name ASC
+            """
+        ).fetchall()
+        entries = [
+            TrialBalanceEntry(
+                name=str(row["name"]),
+                account_type=str(row["account_type"]),
+                balance_cents=int(row["balance_cents"]),
+            )
+            for row in rows
+        ]
+        total_cents = sum(entry.balance_cents for entry in entries)
+        return TrialBalanceReport(entries=entries, total_cents=total_cents)
+
+    def export_reconciliation(self, *, format: Literal["json", "csv"] = "json") -> str:
+        """Export trial balance for reconciliation."""
+        report = self.trial_balance()
+        if format == "json":
+            return json.dumps(
+                {
+                    "accounts": [
+                        {
+                            "name": entry.name,
+                            "account_type": entry.account_type,
+                            "balance_cents": entry.balance_cents,
+                        }
+                        for entry in report.entries
+                    ],
+                    "total_cents": report.total_cents,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+
+        if format == "csv":
+            lines = ["account,account_type,balance_cents"]
+            for entry in report.entries:
+                lines.append(
+                    f"{entry.name},{entry.account_type},{entry.balance_cents}"
+                )
+            lines.append(f"TOTAL,,{report.total_cents}")
+            return "\n".join(lines) + "\n"
+
+        raise LedgerError(
+            "INVALID_REQUEST",
+            f"unsupported export format: {format}",
+            details={"format": format},
+        )
 
     def balance(self, account_name: str) -> int:
         row = self.conn.execute(

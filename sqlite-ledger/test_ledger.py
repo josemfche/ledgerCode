@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -479,6 +480,77 @@ class TestHolds:
         assert tx_id == retry_tx
         assert ledger.get_hold(hold_id).status == "captured"
         assert ledger.balance("bob") == 75
+
+
+class TestReporting:
+    def test_balance_at_matches_journal_replay(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 30)
+
+        assert ledger.balance_at("alice", as_of_seq=2) == 100
+        assert ledger.balance_at("alice", as_of_seq=4) == 70
+        assert ledger.balance_at("bob", as_of_seq=4) == 30
+        assert ledger.balance_at("alice") == ledger.balance_from_journal("alice")
+
+    def test_journal_for_account_pagination(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay 1", "alice", "bob", 10)
+        ledger.transfer("pay 2", "alice", "bob", 15)
+
+        page1 = ledger.journal_for_account("alice", limit=2)
+        assert len(page1.lines) == 2
+        assert page1.next_cursor is not None
+
+        page2 = ledger.journal_for_account(
+            "alice",
+            limit=2,
+            cursor=page1.next_cursor,
+        )
+        assert len(page2.lines) == 1
+        assert page2.next_cursor is None
+        assert [line.seq for line in page1.lines + page2.lines] == [2, 3, 5]
+
+    def test_journal_for_account_seq_range(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay 1", "alice", "bob", 10)
+        ledger.transfer("pay 2", "alice", "bob", 15)
+
+        page = ledger.journal_for_account("alice", after_seq=2, before_seq=4)
+        assert len(page.lines) == 1
+        assert page.lines[0].description == "pay 1"
+
+    def test_trial_balance_sums_to_zero(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 25)
+
+        report = ledger.trial_balance()
+
+        assert report.total_cents == 0
+        balances = {entry.name: entry.balance_cents for entry in report.entries}
+        assert balances["alice"] == 75
+        assert balances["bob"] == 25
+        assert balances["world"] == -100
+
+    def test_export_reconciliation_json(self, ledger: Ledger) -> None:
+        fund(ledger, 50)
+
+        exported = json.loads(ledger.export_reconciliation(format="json"))
+
+        assert exported["total_cents"] == 0
+        assert {row["name"] for row in exported["accounts"]} == {
+            "alice",
+            "bob",
+            "world",
+        }
+
+    def test_export_reconciliation_csv(self, ledger: Ledger) -> None:
+        fund(ledger, 50)
+
+        exported = ledger.export_reconciliation(format="csv")
+
+        assert exported.startswith("account,account_type,balance_cents\n")
+        assert "alice,asset,50" in exported
+        assert exported.endswith("TOTAL,,0\n")
 
 
 class TestBalanceCache:
