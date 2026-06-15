@@ -70,3 +70,27 @@ BEFORE DELETE ON account_balances
 BEGIN
   SELECT RAISE(ABORT, 'account_balances is managed by the ledger');
 END;
+
+-- Merkle roots over contiguous journal seq ranges (built from entry_hash leaves).
+CREATE TABLE merkle_batches (
+  id          INTEGER PRIMARY KEY,
+  from_seq    INTEGER NOT NULL,
+  to_seq      INTEGER NOT NULL,
+  merkle_root TEXT NOT NULL,
+  built_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (from_seq, to_seq)
+);
+
+CREATE INDEX idx_merkle_batches_to_seq ON merkle_batches(to_seq);
+
+CREATE TRIGGER merkle_batches_no_update
+BEFORE UPDATE ON merkle_batches
+BEGIN
+  SELECT RAISE(ABORT, 'merkle_batches is append-only');
+END;
+
+CREATE TRIGGER merkle_batches_no_delete
+BEFORE DELETE ON merkle_batches
+BEGIN
+  SELECT RAISE(ABORT, 'merkle_batches is append-only');
+END;

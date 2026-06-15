@@ -7,6 +7,7 @@ import hashlib
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 GENESIS_HASH = "0" * 64
@@ -22,11 +23,29 @@ class AccountBalance:
     balance_cents: int
 
 
+@dataclass(frozen=True)
+class MerkleBatch:
+    id: int
+    from_seq: int
+    to_seq: int
+    merkle_root: str
+    built_at: str
+
+
+class PostRequest(NamedTuple):
+    description: str
+    lines: list[tuple[str, str, int]]
+    idempotency_key: str | None = None
+
+
 class Ledger:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
+        if not self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
+        ).fetchone():
+            self.conn.executescript(SCHEMA)
 
     def close(self) -> None:
         self.conn.close()
@@ -49,6 +68,25 @@ class Ledger:
     def _balance_delta(side: str, amount_cents: int) -> int:
         return amount_cents if side == "debit" else -amount_cents
 
+    @staticmethod
+    def _merkle_parent(left: str, right: str) -> str:
+        return hashlib.sha256(f"{left}{right}".encode()).hexdigest()
+
+    @classmethod
+    def _merkle_root(cls, leaf_hashes: list[str]) -> str:
+        if not leaf_hashes:
+            raise LedgerError("cannot build merkle root from empty leaves")
+
+        layer = leaf_hashes[:]
+        while len(layer) > 1:
+            if len(layer) % 2 == 1:
+                layer.append(layer[-1])
+            layer = [
+                cls._merkle_parent(layer[index], layer[index + 1])
+                for index in range(0, len(layer), 2)
+            ]
+        return layer[0]
+
     def _lookup_idempotency(self, idempotency_key: str) -> int | None:
         row = self.conn.execute(
             "SELECT id FROM transactions WHERE idempotency_key = ?",
@@ -69,6 +107,14 @@ class Ledger:
             return 0, GENESIS_HASH
         return int(row["seq"]), str(row["entry_hash"])
 
+    def _last_batched_seq(self) -> int:
+        row = self.conn.execute(
+            "SELECT MAX(to_seq) AS last_seq FROM merkle_batches"
+        ).fetchone()
+        if row is None or row["last_seq"] is None:
+            return 0
+        return int(row["last_seq"])
+
     def _update_balance_cache(
         self,
         account_id: int,
@@ -88,6 +134,77 @@ class Ledger:
             """,
             (delta, journal_seq, account_id),
         )
+
+    def _resolve_account_ids(self, lines: list[tuple[str, str, int]]) -> dict[str, int]:
+        account_ids: dict[str, int] = {}
+        for name, side, amount in lines:
+            if side not in ("debit", "credit"):
+                raise LedgerError(f"invalid side: {side}")
+            if amount <= 0:
+                raise LedgerError("line amounts must be positive")
+
+            if name not in account_ids:
+                row = self.conn.execute(
+                    "SELECT id FROM accounts WHERE name = ?",
+                    (name,),
+                ).fetchone()
+                if row is None:
+                    raise LedgerError(f"unknown account: {name}")
+                account_ids[name] = int(row["id"])
+        return account_ids
+
+    def _validate_lines(self, lines: list[tuple[str, str, int]]) -> None:
+        if len(lines) < 2:
+            raise LedgerError("a transaction needs at least two lines")
+
+        debit_total = sum(amount for _, side, amount in lines if side == "debit")
+        credit_total = sum(amount for _, side, amount in lines if side == "credit")
+
+        if debit_total != credit_total:
+            raise LedgerError(
+                f"unbalanced transaction: debits={debit_total} credits={credit_total}"
+            )
+
+        if debit_total <= 0:
+            raise LedgerError("transaction amount must be positive")
+
+    def _insert_post(
+        self,
+        description: str,
+        lines: list[tuple[str, str, int]],
+        account_ids: dict[str, int],
+        idempotency_key: str | None,
+    ) -> int:
+        cur = self.conn.execute(
+            """
+            INSERT INTO transactions (description, idempotency_key)
+            VALUES (?, ?)
+            """,
+            (description, idempotency_key),
+        )
+        tx_id = int(cur.lastrowid)
+
+        seq, prev_hash = self._chain_tip()
+        for name, side, amount in lines:
+            seq += 1
+            account_id = account_ids[name]
+            entry_hash = self._entry_hash(
+                seq, tx_id, account_id, side, amount, prev_hash
+            )
+            self.conn.execute(
+                """
+                INSERT INTO journal_entries (
+                  seq, transaction_id, account_id, side, amount_cents,
+                  prev_hash, entry_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (seq, tx_id, account_id, side, amount, prev_hash, entry_hash),
+            )
+            self._update_balance_cache(account_id, side, amount, seq)
+            prev_hash = entry_hash
+
+        return tx_id
 
     def create_account(self, name: str) -> int:
         try:
@@ -124,66 +241,13 @@ class Ledger:
             if existing is not None:
                 return existing
 
-        if len(lines) < 2:
-            raise LedgerError("a transaction needs at least two lines")
-
-        debit_total = sum(amount for _, side, amount in lines if side == "debit")
-        credit_total = sum(amount for _, side, amount in lines if side == "credit")
-
-        if debit_total != credit_total:
-            raise LedgerError(
-                f"unbalanced transaction: debits={debit_total} credits={credit_total}"
-            )
-
-        if debit_total <= 0:
-            raise LedgerError("transaction amount must be positive")
-
-        account_ids: dict[str, int] = {}
-        for name, side, amount in lines:
-            if side not in ("debit", "credit"):
-                raise LedgerError(f"invalid side: {side}")
-            if amount <= 0:
-                raise LedgerError("line amounts must be positive")
-
-            if name not in account_ids:
-                row = self.conn.execute(
-                    "SELECT id FROM accounts WHERE name = ?",
-                    (name,),
-                ).fetchone()
-                if row is None:
-                    raise LedgerError(f"unknown account: {name}")
-                account_ids[name] = int(row["id"])
+        self._validate_lines(lines)
+        account_ids = self._resolve_account_ids(lines)
 
         try:
-            cur = self.conn.execute(
-                """
-                INSERT INTO transactions (description, idempotency_key)
-                VALUES (?, ?)
-                """,
-                (description, idempotency_key),
+            tx_id = self._insert_post(
+                description, lines, account_ids, idempotency_key
             )
-            tx_id = int(cur.lastrowid)
-
-            seq, prev_hash = self._chain_tip()
-            for name, side, amount in lines:
-                seq += 1
-                account_id = account_ids[name]
-                entry_hash = self._entry_hash(
-                    seq, tx_id, account_id, side, amount, prev_hash
-                )
-                self.conn.execute(
-                    """
-                    INSERT INTO journal_entries (
-                      seq, transaction_id, account_id, side, amount_cents,
-                      prev_hash, entry_hash
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (seq, tx_id, account_id, side, amount, prev_hash, entry_hash),
-                )
-                self._update_balance_cache(account_id, side, amount, seq)
-                prev_hash = entry_hash
-
             self.conn.commit()
             return tx_id
         except sqlite3.IntegrityError as exc:
@@ -192,6 +256,44 @@ class Ledger:
                 existing = self._lookup_idempotency(idempotency_key)
                 if existing is not None:
                     return existing
+            raise LedgerError(str(exc)) from exc
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError(str(exc)) from exc
+
+    def post_many(self, items: list[PostRequest]) -> list[int]:
+        """Post multiple transactions in a single SQLite transaction."""
+        if not items:
+            return []
+
+        tx_ids: list[int] = []
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for item in items:
+                if item.idempotency_key:
+                    existing = self._lookup_idempotency(item.idempotency_key)
+                    if existing is not None:
+                        tx_ids.append(existing)
+                        continue
+
+                self._validate_lines(item.lines)
+                account_ids = self._resolve_account_ids(item.lines)
+                tx_ids.append(
+                    self._insert_post(
+                        item.description,
+                        item.lines,
+                        account_ids,
+                        item.idempotency_key,
+                    )
+                )
+
+            self.conn.commit()
+            return tx_ids
+        except LedgerError:
+            self.conn.rollback()
+            raise
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
             raise LedgerError(str(exc)) from exc
         except sqlite3.Error as exc:
             self.conn.rollback()
@@ -326,6 +428,200 @@ class Ledger:
                     f"balance cache mismatch for {row['name']}: "
                     f"cache={row['cached']} journal={row['from_journal']}"
                 )
+
+    def verify_balanced(self) -> None:
+        rows = self.conn.execute(
+            """
+            SELECT
+              transaction_id,
+              SUM(CASE WHEN side = 'debit' THEN amount_cents ELSE 0 END) AS debits,
+              SUM(CASE WHEN side = 'credit' THEN amount_cents ELSE 0 END) AS credits
+            FROM journal_entries
+            GROUP BY transaction_id
+            HAVING debits != credits
+            """
+        ).fetchall()
+
+        if rows:
+            tx_id = int(rows[0]["transaction_id"])
+            raise LedgerError(f"unbalanced transaction in journal: tx_id={tx_id}")
+
+    def verify_conservation(self) -> None:
+        total = sum(account.balance_cents for account in self.all_balances())
+        if total != 0:
+            raise LedgerError(f"balances do not sum to zero: total={total}")
+
+    def _entry_hashes_for_range(self, from_seq: int, to_seq: int) -> list[str]:
+        rows = self.conn.execute(
+            """
+            SELECT entry_hash
+            FROM journal_entries
+            WHERE seq BETWEEN ? AND ?
+            ORDER BY seq ASC
+            """,
+            (from_seq, to_seq),
+        ).fetchall()
+
+        if not rows:
+            raise LedgerError(f"no journal entries for seq {from_seq}..{to_seq}")
+
+        hashes = [str(row["entry_hash"]) for row in rows]
+        expected_count = to_seq - from_seq + 1
+        if len(hashes) != expected_count:
+            raise LedgerError(
+                f"missing journal entries in seq range {from_seq}..{to_seq}"
+            )
+        return hashes
+
+    def build_merkle_batches(
+        self,
+        batch_size: int = 1000,
+        *,
+        include_partial: bool = False,
+    ) -> int:
+        if batch_size <= 0:
+            raise LedgerError("batch_size must be positive")
+
+        batches_created = 0
+        while True:
+            from_seq = self._last_batched_seq() + 1
+            rows = self.conn.execute(
+                """
+                SELECT seq, entry_hash
+                FROM journal_entries
+                WHERE seq >= ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (from_seq, batch_size),
+            ).fetchall()
+
+            if not rows:
+                break
+            if len(rows) < batch_size and not include_partial:
+                break
+
+            leaf_hashes = [str(row["entry_hash"]) for row in rows]
+            to_seq = int(rows[-1]["seq"])
+            root = self._merkle_root(leaf_hashes)
+
+            self.conn.execute(
+                """
+                INSERT INTO merkle_batches (from_seq, to_seq, merkle_root)
+                VALUES (?, ?, ?)
+                """,
+                (from_seq, to_seq, root),
+            )
+            self.conn.commit()
+            batches_created += 1
+
+            if len(rows) < batch_size:
+                break
+
+        return batches_created
+
+    def list_merkle_batches(self) -> list[MerkleBatch]:
+        rows = self.conn.execute(
+            """
+            SELECT id, from_seq, to_seq, merkle_root, built_at
+            FROM merkle_batches
+            ORDER BY from_seq ASC
+            """
+        ).fetchall()
+        return [
+            MerkleBatch(
+                id=int(row["id"]),
+                from_seq=int(row["from_seq"]),
+                to_seq=int(row["to_seq"]),
+                merkle_root=str(row["merkle_root"]),
+                built_at=str(row["built_at"]),
+            )
+            for row in rows
+        ]
+
+    def verify_merkle_batches(self) -> None:
+        for batch in self.list_merkle_batches():
+            leaf_hashes = self._entry_hashes_for_range(batch.from_seq, batch.to_seq)
+            recomputed = self._merkle_root(leaf_hashes)
+            if recomputed != batch.merkle_root:
+                raise LedgerError(
+                    f"merkle batch {batch.id} root mismatch for "
+                    f"seq {batch.from_seq}..{batch.to_seq}"
+                )
+
+    def merkle_proof(self, seq: int) -> tuple[str, list[tuple[str, str]]]:
+        batch_row = self.conn.execute(
+            """
+            SELECT from_seq, to_seq, merkle_root
+            FROM merkle_batches
+            WHERE ? BETWEEN from_seq AND to_seq
+            ORDER BY from_seq ASC
+            LIMIT 1
+            """,
+            (seq,),
+        ).fetchone()
+
+        if batch_row is None:
+            raise LedgerError(f"seq {seq} is not covered by any merkle batch")
+
+        from_seq = int(batch_row["from_seq"])
+        to_seq = int(batch_row["to_seq"])
+        leaf_hashes = self._entry_hashes_for_range(from_seq, to_seq)
+        index = seq - from_seq
+        if index < 0 or index >= len(leaf_hashes):
+            raise LedgerError(f"seq {seq} is outside batch range")
+
+        proof: list[tuple[str, str]] = []
+        layer = leaf_hashes[:]
+        current_index = index
+
+        while len(layer) > 1:
+            if len(layer) % 2 == 1:
+                layer.append(layer[-1])
+
+            sibling_index = (
+                current_index - 1 if current_index % 2 == 1 else current_index + 1
+            )
+            if sibling_index >= len(layer):
+                sibling_index = current_index
+
+            side = "left" if current_index % 2 == 1 else "right"
+            proof.append((layer[sibling_index], side))
+
+            layer = [
+                self._merkle_parent(layer[i], layer[i + 1])
+                for i in range(0, len(layer), 2)
+            ]
+            current_index //= 2
+
+        return str(batch_row["merkle_root"]), proof
+
+    def run_integrity_checks(
+        self,
+        *,
+        chain: bool = True,
+        cache: bool = True,
+        balanced: bool = True,
+        conservation: bool = True,
+        merkle: bool = True,
+    ) -> list[str]:
+        checks: list[tuple[str, object]] = []
+        if chain:
+            checks.append(("chain", self.verify_chain))
+        if cache:
+            checks.append(("cache", self.verify_cache))
+        if balanced:
+            checks.append(("balanced", self.verify_balanced))
+        if conservation:
+            checks.append(("conservation", self.verify_conservation))
+        if merkle:
+            checks.append(("merkle", self.verify_merkle_batches))
+
+        passed: list[str] = []
+        for name, fn in checks:
+            fn()
+            passed.append(name)
+        return passed
 
     def journal(self, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute(

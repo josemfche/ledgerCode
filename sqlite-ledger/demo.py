@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run a minimal ledger scenario with phase 1-3 features."""
+"""Run a minimal ledger scenario with production hardening features."""
 
 from pathlib import Path
 
-from ledger import Ledger
+from ledger import Ledger, PostRequest
 
 
 def cents(dollars: float) -> int:
@@ -32,59 +32,60 @@ def main() -> None:
         idempotency_key="fund-initial-001",
     )
 
-    # Retry with same idempotency key — must not double-post.
     tx2 = ledger.post(
         "Initial funding (retry)",
         funding_lines,
         idempotency_key="fund-initial-001",
     )
 
-    ledger.transfer(
-        "Alice pays Bob for lunch",
-        from_account="alice",
-        to_account="bob",
-        amount_cents=cents(25),
-        idempotency_key="transfer-lunch-001",
+    tx_ids = ledger.post_many(
+        [
+            PostRequest(
+                "Alice pays Bob for coffee",
+                [
+                    ("alice", "credit", cents(5)),
+                    ("bob", "debit", cents(5)),
+                ],
+                idempotency_key="batch-coffee-001",
+            ),
+            PostRequest(
+                "Alice pays Bob for lunch",
+                [
+                    ("alice", "credit", cents(25)),
+                    ("bob", "debit", cents(25)),
+                ],
+                idempotency_key="batch-lunch-001",
+            ),
+        ]
     )
+
+    batches = ledger.build_merkle_batches(batch_size=2, include_partial=True)
+    root, proof = ledger.merkle_proof(4)
 
     print("Idempotency:")
     print(f"  first post tx_id={tx1}, retry tx_id={tx2}, match={tx1 == tx2}")
+
+    print("\nBatch post:")
+    print(f"  tx_ids={tx_ids}")
 
     print("\nBalances (from cache):")
     for account in ledger.all_balances():
         print(f"  {account.name:8} ${account.balance_cents / 100:,.2f}")
 
-    print("\nJournal (append-only, hash-chained):")
-    for row in ledger.journal():
-        sign = "+" if row["side"] == "debit" else "-"
-        key = row["idempotency_key"] or "-"
+    print("\nMerkle batches:")
+    for batch in ledger.list_merkle_batches():
         print(
-            f"  seq={row['seq']:02d} tx#{row['tx_id']} {row['account']:8} "
-            f"{sign}${row['amount_cents'] / 100:,.2f}  "
-            f"key={key}  hash={row['entry_hash'][:12]}..."
+            f"  batch#{batch.id} seq {batch.from_seq}..{batch.to_seq} "
+            f"root={batch.merkle_root[:12]}..."
         )
+    print(f"  proof for seq=4 root={root[:12]}... steps={len(proof)}")
 
     print("\nIntegrity checks:")
-    try:
-        ledger.verify_chain()
-        print("  hash chain: OK")
-    except Exception as exc:
-        print(f"  hash chain: FAILED ({exc})")
-
-    try:
-        ledger.verify_cache()
-        print("  balance cache: OK")
-    except Exception as exc:
-        print(f"  balance cache: FAILED ({exc})")
-
-    try:
-        ledger.conn.execute("DELETE FROM journal_entries WHERE id = 1")
-        ledger.conn.commit()
-        print("  append-only: FAILED (delete was allowed)")
-    except Exception:
-        print("  append-only: OK (delete blocked by trigger)")
+    for check in ledger.run_integrity_checks():
+        print(f"  {check}: OK")
 
     ledger.close()
+    print(f"\nRun full CLI: python integrity.py {db_path.name}")
 
 
 if __name__ == "__main__":

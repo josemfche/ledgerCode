@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-from ledger import GENESIS_HASH, Ledger, LedgerError
+from ledger import GENESIS_HASH, Ledger, LedgerError, PostRequest
 
 
 @pytest.fixture
@@ -75,6 +78,49 @@ class TestTransfer:
         assert ledger.balance("alice") == 70
         assert ledger.balance("bob") == 30
         assert ledger.balance("world") == -100
+
+
+class TestPostMany:
+    def test_posts_multiple_transactions_atomically(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        tx_ids = ledger.post_many(
+            [
+                PostRequest(
+                    "pay 1",
+                    [("alice", "credit", 10), ("bob", "debit", 10)],
+                    "batch-1",
+                ),
+                PostRequest(
+                    "pay 2",
+                    [("alice", "credit", 5), ("bob", "debit", 5)],
+                    "batch-2",
+                ),
+            ]
+        )
+
+        assert tx_ids == [2, 3]
+        assert ledger.balance("alice") == 85
+        assert ledger.balance("bob") == 15
+
+    def test_post_many_rolls_back_on_failure(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        with pytest.raises(LedgerError, match="unbalanced transaction"):
+            ledger.post_many(
+                [
+                    PostRequest(
+                        "good",
+                        [("alice", "credit", 10), ("bob", "debit", 10)],
+                    ),
+                    PostRequest(
+                        "bad",
+                        [("alice", "debit", 10), ("bob", "credit", 9)],
+                    ),
+                ]
+            )
+
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("bob") == 0
 
 
 class TestIdempotency:
@@ -155,6 +201,84 @@ class TestHashChain:
         ledger.verify_chain()
 
 
+class TestMerkleBatches:
+    def test_build_and_verify_merkle_batches(self, ledger: Ledger) -> None:
+        ledger.post(
+            "fund",
+            [
+                ("world", "credit", 100),
+                ("alice", "debit", 60),
+                ("bob", "debit", 40),
+            ],
+        )
+
+        created = ledger.build_merkle_batches(batch_size=2, include_partial=True)
+
+        assert created == 2
+        assert len(ledger.list_merkle_batches()) == 2
+        ledger.verify_merkle_batches()
+
+    def test_merkle_proof_matches_batch_root(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 10)
+        ledger.build_merkle_batches(batch_size=2, include_partial=True)
+
+        root, proof = ledger.merkle_proof(2)
+        assert proof
+
+        leaf = ledger.conn.execute(
+            "SELECT entry_hash FROM journal_entries WHERE seq = 2"
+        ).fetchone()["entry_hash"]
+
+        computed = leaf
+        for sibling_hash, side in proof:
+            if side == "left":
+                computed = Ledger._merkle_parent(sibling_hash, computed)
+            else:
+                computed = Ledger._merkle_parent(computed, sibling_hash)
+
+        assert computed == root
+
+
+class TestIntegrityChecks:
+    def test_verify_balanced_and_conservation(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 25)
+
+        ledger.verify_balanced()
+        ledger.verify_conservation()
+
+    def test_run_integrity_checks_returns_all_passed(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.build_merkle_batches(batch_size=2, include_partial=True)
+
+        passed = ledger.run_integrity_checks()
+        assert passed == ["chain", "cache", "balanced", "conservation", "merkle"]
+
+
+class TestIntegrityCli:
+    def test_integrity_cli_passes_on_valid_db(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "ledger.db"
+        ledger = Ledger(db_path)
+        ledger.create_account("world")
+        ledger.create_account("alice")
+        fund(ledger, 50)
+        ledger.build_merkle_batches(batch_size=2, include_partial=True)
+        ledger.close()
+
+        result = subprocess.run(
+            [sys.executable, "integrity.py", str(db_path)],
+            cwd=Path(__file__).parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        assert "[ok] chain" in result.stdout
+        assert "[ok] merkle" in result.stdout
+
+
 class TestAppendOnly:
     def test_journal_delete_is_blocked(self, ledger: Ledger) -> None:
         fund(ledger, 10)
@@ -177,4 +301,12 @@ class TestAppendOnly:
 
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             ledger.conn.execute("DELETE FROM transactions WHERE id = 1")
+            ledger.conn.commit()
+
+    def test_merkle_batch_delete_is_blocked(self, ledger: Ledger) -> None:
+        fund(ledger, 10)
+        ledger.build_merkle_batches(batch_size=2, include_partial=True)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            ledger.conn.execute("DELETE FROM merkle_batches WHERE id = 1")
             ledger.conn.commit()
