@@ -8,21 +8,32 @@ CREATE TABLE accounts (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Materialized balance cache (updated atomically with each post).
+CREATE TABLE account_balances (
+  account_id    INTEGER PRIMARY KEY REFERENCES accounts(id),
+  balance_cents INTEGER NOT NULL DEFAULT 0,
+  journal_seq   INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- A transaction groups balanced journal lines (double-entry).
 CREATE TABLE transactions (
-  id          INTEGER PRIMARY KEY,
-  description TEXT NOT NULL,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  id              INTEGER PRIMARY KEY,
+  description     TEXT NOT NULL,
+  idempotency_key TEXT UNIQUE,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Append-only journal. Each row is one debit OR one credit line.
--- amount_cents is always positive; side tells you which way it flows.
 CREATE TABLE journal_entries (
   id             INTEGER PRIMARY KEY,
+  seq            INTEGER NOT NULL UNIQUE,
   transaction_id INTEGER NOT NULL REFERENCES transactions(id),
   account_id     INTEGER NOT NULL REFERENCES accounts(id),
   side           TEXT NOT NULL CHECK (side IN ('debit', 'credit')),
   amount_cents   INTEGER NOT NULL CHECK (amount_cents > 0),
+  prev_hash      TEXT NOT NULL,
+  entry_hash     TEXT NOT NULL,
   created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -52,4 +63,10 @@ CREATE TRIGGER transactions_no_delete
 BEFORE DELETE ON transactions
 BEGIN
   SELECT RAISE(ABORT, 'transactions is append-only');
+END;
+
+CREATE TRIGGER account_balances_no_delete
+BEFORE DELETE ON account_balances
+BEGIN
+  SELECT RAISE(ABORT, 'account_balances is managed by the ledger');
 END;

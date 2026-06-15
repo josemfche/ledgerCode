@@ -1,0 +1,180 @@
+"""Tests for the SQLite double-entry ledger."""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from ledger import GENESIS_HASH, Ledger, LedgerError
+
+
+@pytest.fixture
+def ledger() -> Ledger:
+    db = Ledger(":memory:")
+    db.create_account("world")
+    db.create_account("alice")
+    db.create_account("bob")
+    yield db
+    db.close()
+
+
+def fund(
+    ledger: Ledger,
+    amount: int,
+    *,
+    idempotency_key: str | None = None,
+) -> int:
+    return ledger.post(
+        "fund",
+        [
+            ("world", "credit", amount),
+            ("alice", "debit", amount),
+        ],
+        idempotency_key=idempotency_key,
+    )
+
+
+class TestPosting:
+    def test_balanced_post_updates_balances(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("world") == -100
+
+    def test_unbalanced_post_is_rejected(self, ledger: Ledger) -> None:
+        with pytest.raises(LedgerError, match="unbalanced transaction"):
+            ledger.post(
+                "bad",
+                [
+                    ("alice", "debit", 50),
+                    ("bob", "credit", 40),
+                ],
+            )
+
+    def test_unknown_account_is_rejected(self, ledger: Ledger) -> None:
+        with pytest.raises(LedgerError, match="unknown account"):
+            ledger.post(
+                "bad",
+                [
+                    ("ghost", "debit", 10),
+                    ("bob", "credit", 10),
+                ],
+            )
+
+    def test_single_line_post_is_rejected(self, ledger: Ledger) -> None:
+        with pytest.raises(LedgerError, match="at least two lines"):
+            ledger.post("bad", [("alice", "debit", 10)])
+
+
+class TestTransfer:
+    def test_transfer_moves_balance(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 30)
+
+        assert ledger.balance("alice") == 70
+        assert ledger.balance("bob") == 30
+        assert ledger.balance("world") == -100
+
+
+class TestIdempotency:
+    def test_retry_returns_same_tx_and_does_not_double_post(
+        self, ledger: Ledger
+    ) -> None:
+        tx1 = fund(ledger, 100, idempotency_key="fund-001")
+        tx2 = fund(ledger, 100, idempotency_key="fund-001")
+
+        assert tx1 == tx2
+        assert ledger.balance("alice") == 100
+
+    def test_transfer_idempotency(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        tx1 = ledger.transfer(
+            "pay", "alice", "bob", 25, idempotency_key="xfer-001"
+        )
+        tx2 = ledger.transfer(
+            "pay retry", "alice", "bob", 25, idempotency_key="xfer-001"
+        )
+
+        assert tx1 == tx2
+        assert ledger.balance("alice") == 75
+        assert ledger.balance("bob") == 25
+
+
+class TestBalanceCache:
+    def test_cache_matches_journal(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 30)
+
+        assert ledger.balance("alice") == ledger.balance_from_journal("alice")
+        assert ledger.balance("bob") == ledger.balance_from_journal("bob")
+
+    def test_verify_cache_passes(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.verify_cache()
+
+    def test_all_balances_lists_accounts(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        names = {b.name for b in ledger.all_balances()}
+
+        assert names == {"alice", "bob", "world"}
+
+
+class TestHashChain:
+    def test_first_entry_links_to_genesis(self, ledger: Ledger) -> None:
+        fund(ledger, 50)
+
+        row = ledger.conn.execute(
+            "SELECT prev_hash FROM journal_entries ORDER BY seq LIMIT 1"
+        ).fetchone()
+
+        assert row["prev_hash"] == GENESIS_HASH
+
+    def test_seq_is_monotonic_per_line(self, ledger: Ledger) -> None:
+        ledger.post(
+            "multi",
+            [
+                ("world", "credit", 100),
+                ("alice", "debit", 60),
+                ("bob", "debit", 40),
+            ],
+        )
+
+        seqs = [
+            int(r["seq"])
+            for r in ledger.conn.execute(
+                "SELECT seq FROM journal_entries ORDER BY seq"
+            ).fetchall()
+        ]
+
+        assert seqs == [1, 2, 3]
+
+    def test_verify_chain_passes(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 10)
+        ledger.verify_chain()
+
+
+class TestAppendOnly:
+    def test_journal_delete_is_blocked(self, ledger: Ledger) -> None:
+        fund(ledger, 10)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            ledger.conn.execute("DELETE FROM journal_entries WHERE seq = 1")
+            ledger.conn.commit()
+
+    def test_journal_update_is_blocked(self, ledger: Ledger) -> None:
+        fund(ledger, 10)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            ledger.conn.execute(
+                "UPDATE journal_entries SET amount_cents = 999 WHERE seq = 1"
+            )
+            ledger.conn.commit()
+
+    def test_transaction_delete_is_blocked(self, ledger: Ledger) -> None:
+        fund(ledger, 10)
+
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            ledger.conn.execute("DELETE FROM transactions WHERE id = 1")
+            ledger.conn.commit()
