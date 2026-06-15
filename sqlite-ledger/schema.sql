@@ -3,9 +3,11 @@ PRAGMA foreign_keys = ON;
 
 -- Accounts are identities that hold balances (derived from the journal).
 CREATE TABLE accounts (
-  id         INTEGER PRIMARY KEY,
-  name       TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  id           INTEGER PRIMARY KEY,
+  name         TEXT NOT NULL UNIQUE,
+  account_type TEXT NOT NULL DEFAULT 'asset'
+    CHECK (account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense', 'world')),
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Materialized balance cache (updated atomically with each post).

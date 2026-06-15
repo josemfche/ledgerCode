@@ -11,6 +11,12 @@ from typing import NamedTuple
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 GENESIS_HASH = "0" * 64
+ACCOUNT_TYPES = frozenset(
+    {"asset", "liability", "equity", "revenue", "expense", "world"}
+)
+NO_OVERDRAFT_TYPES = frozenset(
+    {"asset", "liability", "equity", "revenue", "expense"}
+)
 
 
 class LedgerError(Exception):
@@ -42,10 +48,17 @@ class Ledger:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
+        self._configure_connection()
         if not self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
         ).fetchone():
             self.conn.executescript(SCHEMA)
+            self._configure_connection()
+
+    def _configure_connection(self) -> None:
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+        self.conn.execute("PRAGMA synchronous = FULL")
 
     def close(self) -> None:
         self.conn.close()
@@ -168,6 +181,41 @@ class Ledger:
         if debit_total <= 0:
             raise LedgerError("transaction amount must be positive")
 
+    def _check_balance_policy(
+        self,
+        lines: list[tuple[str, str, int]],
+        account_ids: dict[str, int],
+    ) -> None:
+        net_deltas: dict[int, int] = {}
+        for name, side, amount in lines:
+            account_id = account_ids[name]
+            delta = self._balance_delta(side, amount)
+            net_deltas[account_id] = net_deltas.get(account_id, 0) + delta
+
+        for account_id, delta in net_deltas.items():
+            row = self.conn.execute(
+                """
+                SELECT a.name, a.account_type, b.balance_cents
+                FROM accounts a
+                JOIN account_balances b ON b.account_id = a.id
+                WHERE a.id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise LedgerError(f"missing balance row for account_id={account_id}")
+
+            account_type = str(row["account_type"])
+            if account_type not in NO_OVERDRAFT_TYPES:
+                continue
+
+            projected = int(row["balance_cents"]) + delta
+            if projected < 0:
+                raise LedgerError(
+                    f"insufficient funds on {row['name']}: "
+                    f"balance={row['balance_cents']} delta={delta}"
+                )
+
     def _insert_post(
         self,
         description: str,
@@ -175,6 +223,8 @@ class Ledger:
         account_ids: dict[str, int],
         idempotency_key: str | None,
     ) -> int:
+        self._check_balance_policy(lines, account_ids)
+
         cur = self.conn.execute(
             """
             INSERT INTO transactions (description, idempotency_key)
@@ -206,11 +256,14 @@ class Ledger:
 
         return tx_id
 
-    def create_account(self, name: str) -> int:
+    def create_account(self, name: str, *, account_type: str = "asset") -> int:
+        if account_type not in ACCOUNT_TYPES:
+            raise LedgerError(f"invalid account_type: {account_type}")
+
         try:
             cur = self.conn.execute(
-                "INSERT INTO accounts (name) VALUES (?)",
-                (name,),
+                "INSERT INTO accounts (name, account_type) VALUES (?, ?)",
+                (name, account_type),
             )
             account_id = int(cur.lastrowid)
             self.conn.execute(
@@ -245,11 +298,15 @@ class Ledger:
         account_ids = self._resolve_account_ids(lines)
 
         try:
+            self.conn.execute("BEGIN IMMEDIATE")
             tx_id = self._insert_post(
                 description, lines, account_ids, idempotency_key
             )
             self.conn.commit()
             return tx_id
+        except LedgerError:
+            self.conn.rollback()
+            raise
         except sqlite3.IntegrityError as exc:
             self.conn.rollback()
             if idempotency_key:

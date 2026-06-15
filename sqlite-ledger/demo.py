@@ -16,7 +16,7 @@ def main() -> None:
 
     ledger = Ledger(db_path)
 
-    ledger.create_account("world")
+    ledger.create_account("world", account_type="world")
     ledger.create_account("alice")
     ledger.create_account("bob")
 

@@ -15,7 +15,7 @@ from ledger import GENESIS_HASH, Ledger, LedgerError, PostRequest
 @pytest.fixture
 def ledger() -> Ledger:
     db = Ledger(":memory:")
-    db.create_account("world")
+    db.create_account("world", account_type="world")
     db.create_account("alice")
     db.create_account("bob")
     yield db
@@ -78,6 +78,84 @@ class TestTransfer:
         assert ledger.balance("alice") == 70
         assert ledger.balance("bob") == 30
         assert ledger.balance("world") == -100
+
+    def test_transfer_rejects_insufficient_funds(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        with pytest.raises(LedgerError, match="insufficient funds on alice"):
+            ledger.transfer("pay", "alice", "bob", 150)
+
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("bob") == 0
+
+
+class TestAccountTypes:
+    def test_create_account_with_type(self, ledger: Ledger) -> None:
+        escrow_id = ledger.create_account("escrow", account_type="liability")
+
+        row = ledger.conn.execute(
+            "SELECT account_type FROM accounts WHERE id = ?",
+            (escrow_id,),
+        ).fetchone()
+
+        assert row["account_type"] == "liability"
+
+    def test_invalid_account_type_is_rejected(self, ledger: Ledger) -> None:
+        with pytest.raises(LedgerError, match="invalid account_type"):
+            ledger.create_account("bad", account_type="crypto")
+
+    def test_world_can_go_negative(self, ledger: Ledger) -> None:
+        fund(ledger, 500)
+
+        assert ledger.balance("world") == -500
+
+    def test_liability_rejects_overdraft(self, ledger: Ledger) -> None:
+        ledger.create_account("escrow", account_type="liability")
+
+        with pytest.raises(LedgerError, match="insufficient funds on escrow"):
+            ledger.post(
+                "drain escrow",
+                [
+                    ("escrow", "credit", 10),
+                    ("world", "debit", 10),
+                ],
+            )
+
+
+class TestBalancePolicy:
+    def test_post_rejects_insufficient_funds(self, ledger: Ledger) -> None:
+        fund(ledger, 50)
+
+        with pytest.raises(LedgerError, match="insufficient funds on alice"):
+            ledger.post(
+                "overspend",
+                [
+                    ("alice", "credit", 60),
+                    ("bob", "debit", 60),
+                ],
+            )
+
+        assert ledger.balance("alice") == 50
+
+    def test_post_many_rolls_back_on_insufficient_funds(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        with pytest.raises(LedgerError, match="insufficient funds on alice"):
+            ledger.post_many(
+                [
+                    PostRequest(
+                        "good",
+                        [("alice", "credit", 10), ("bob", "debit", 10)],
+                    ),
+                    PostRequest(
+                        "bad",
+                        [("alice", "credit", 200), ("bob", "debit", 200)],
+                    ),
+                ]
+            )
+
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("bob") == 0
 
 
 class TestPostMany:
@@ -260,7 +338,7 @@ class TestIntegrityCli:
     def test_integrity_cli_passes_on_valid_db(self, tmp_path: Path) -> None:
         db_path = tmp_path / "ledger.db"
         ledger = Ledger(db_path)
-        ledger.create_account("world")
+        ledger.create_account("world", account_type="world")
         ledger.create_account("alice")
         fund(ledger, 50)
         ledger.build_merkle_batches(batch_size=2, include_partial=True)
