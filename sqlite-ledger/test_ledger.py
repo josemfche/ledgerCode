@@ -324,6 +324,163 @@ class TestStructuredErrors:
         assert exc.value.code == "UNKNOWN_ACCOUNT"
 
 
+class TestReversals:
+    def test_reverse_posts_mirror_lines_and_links_original(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        original_tx = ledger.transfer("pay", "alice", "bob", 30)
+
+        reversal_tx = ledger.reverse(original_tx, description="undo pay")
+
+        original = ledger.get_transaction(original_tx)
+        reversal = ledger.get_transaction(reversal_tx)
+
+        assert reversal["reverses_transaction_id"] == original_tx
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("bob") == 0
+
+        original_lines = ledger.conn.execute(
+            """
+            SELECT a.name, j.side, j.amount_cents
+            FROM journal_entries j
+            JOIN accounts a ON a.id = j.account_id
+            WHERE j.transaction_id = ?
+            ORDER BY j.seq
+            """,
+            (original_tx,),
+        ).fetchall()
+        reversal_lines = ledger.conn.execute(
+            """
+            SELECT a.name, j.side, j.amount_cents
+            FROM journal_entries j
+            JOIN accounts a ON a.id = j.account_id
+            WHERE j.transaction_id = ?
+            ORDER BY j.seq
+            """,
+            (reversal_tx,),
+        ).fetchall()
+
+        assert len(original_lines) == len(reversal_lines)
+        for orig, rev in zip(original_lines, reversal_lines, strict=True):
+            assert orig["name"] == rev["name"]
+            assert orig["amount_cents"] == rev["amount_cents"]
+            assert orig["side"] != rev["side"]
+
+    def test_cannot_reverse_twice(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        original_tx = ledger.transfer("pay", "alice", "bob", 20)
+        ledger.reverse(original_tx)
+
+        with pytest.raises(LedgerError, match="already reversed") as exc:
+            ledger.reverse(original_tx)
+
+        assert exc.value.code == "ALREADY_REVERSED"
+
+    def test_reverse_idempotency(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        original_tx = ledger.transfer("pay", "alice", "bob", 15)
+
+        tx1 = ledger.reverse(
+            original_tx,
+            idempotency_key="reverse-001",
+        )
+        tx2 = ledger.reverse(
+            original_tx,
+            idempotency_key="reverse-001",
+        )
+
+        assert tx1 == tx2
+        assert ledger.balance("alice") == 100
+
+
+class TestHolds:
+    def test_place_hold_reduces_available_balance(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        hold_id = ledger.place_hold("alice", 40)
+
+        assert ledger.balance("alice") == 100
+        assert ledger.available_balance("alice") == 60
+        hold = ledger.get_hold(hold_id)
+        assert hold.status == "pending"
+        assert hold.amount_cents == 40
+
+    def test_cannot_spend_held_funds(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        ledger.place_hold("alice", 80)
+
+        with pytest.raises(LedgerError, match="insufficient available funds"):
+            ledger.transfer("pay", "alice", "bob", 50)
+
+        assert ledger.balance("alice") == 100
+
+    def test_capture_hold_posts_transfer(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        hold_id = ledger.place_hold("alice", 30)
+
+        tx_id = ledger.capture_hold(
+            hold_id,
+            "bob",
+            "capture hold",
+            idempotency_key="capture-001",
+        )
+
+        assert ledger.balance("alice") == 70
+        assert ledger.balance("bob") == 30
+        assert ledger.available_balance("alice") == 70
+
+        hold = ledger.get_hold(hold_id)
+        assert hold.status == "captured"
+        assert hold.capture_transaction_id == tx_id
+
+    def test_release_hold_frees_available_balance(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        hold_id = ledger.place_hold("alice", 60)
+
+        assert ledger.available_balance("alice") == 40
+
+        ledger.release_hold(hold_id)
+
+        assert ledger.available_balance("alice") == 100
+        assert ledger.get_hold(hold_id).status == "released"
+        ledger.transfer("pay", "alice", "bob", 50)
+        assert ledger.balance("alice") == 50
+
+    def test_hold_lifecycle(self, ledger: Ledger) -> None:
+        fund(ledger, 200)
+        hold_id = ledger.place_hold(
+            "alice",
+            75,
+            idempotency_key="hold-001",
+            correlation_id="order-9",
+            metadata={"order_id": "9"},
+        )
+        retry_hold = ledger.place_hold(
+            "alice",
+            75,
+            idempotency_key="hold-001",
+        )
+
+        assert hold_id == retry_hold
+        assert ledger.available_balance("alice") == 125
+
+        tx_id = ledger.capture_hold(
+            hold_id,
+            "bob",
+            "order capture",
+            idempotency_key="capture-9",
+        )
+        retry_tx = ledger.capture_hold(
+            hold_id,
+            "bob",
+            "order capture",
+            idempotency_key="capture-9",
+        )
+
+        assert tx_id == retry_tx
+        assert ledger.get_hold(hold_id).status == "captured"
+        assert ledger.balance("bob") == 75
+
+
 class TestBalanceCache:
     def test_cache_matches_journal(self, ledger: Ledger) -> None:
         fund(ledger, 100)

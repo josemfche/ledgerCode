@@ -49,6 +49,20 @@ class MerkleBatch:
     built_at: str
 
 
+@dataclass(frozen=True)
+class Hold:
+    id: int
+    account_name: str
+    amount_cents: int
+    status: str
+    capture_transaction_id: int | None
+    correlation_id: str | None
+    actor: str | None
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
 class PostRequest(NamedTuple):
     description: str
     lines: list[tuple[str, str, int]]
@@ -156,6 +170,77 @@ class Ledger:
             )
 
         return int(row["id"])
+
+    def _pending_hold_total(self, account_id: int) -> int:
+        row = self.conn.execute(
+            """
+            SELECT COALESCE(SUM(amount_cents), 0) AS held
+            FROM holds
+            WHERE account_id = ? AND status = 'pending'
+            """,
+            (account_id,),
+        ).fetchone()
+        return int(row["held"])
+
+    def _account_id_by_name(self, account_name: str) -> int:
+        row = self.conn.execute(
+            "SELECT id FROM accounts WHERE name = ?",
+            (account_name,),
+        ).fetchone()
+        if row is None:
+            raise LedgerError(
+                "UNKNOWN_ACCOUNT",
+                f"unknown account: {account_name}",
+                details={"account": account_name},
+            )
+        return int(row["id"])
+
+    def _lookup_hold_idempotency(self, idempotency_key: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM holds WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def _hold_row_to_hold(self, row: sqlite3.Row) -> Hold:
+        metadata = json.loads(row["metadata"]) if row["metadata"] else None
+        return Hold(
+            id=int(row["id"]),
+            account_name=str(row["account_name"]),
+            amount_cents=int(row["amount_cents"]),
+            status=str(row["status"]),
+            capture_transaction_id=(
+                int(row["capture_transaction_id"])
+                if row["capture_transaction_id"] is not None
+                else None
+            ),
+            correlation_id=row["correlation_id"],
+            actor=row["actor"],
+            metadata=metadata,
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def _get_hold_row(self, hold_id: int) -> sqlite3.Row:
+        row = self.conn.execute(
+            """
+            SELECT
+              h.id, a.name AS account_name, h.amount_cents, h.status,
+              h.capture_transaction_id, h.correlation_id, h.actor,
+              h.metadata, h.created_at, h.updated_at
+            FROM holds h
+            JOIN accounts a ON a.id = h.account_id
+            WHERE h.id = ?
+            """,
+            (hold_id,),
+        ).fetchone()
+        if row is None:
+            raise LedgerError(
+                "UNKNOWN_HOLD",
+                f"unknown hold: {hold_id}",
+                details={"hold_id": hold_id},
+            )
+        return row
 
     def _chain_tip(self) -> tuple[int, str]:
         row = self.conn.execute(
@@ -277,15 +362,30 @@ class Ledger:
             if account_type not in NO_OVERDRAFT_TYPES:
                 continue
 
-            projected = int(row["balance_cents"]) + delta
+            balance = int(row["balance_cents"])
+            held = self._pending_hold_total(account_id)
+            projected = balance + delta
             if projected < 0:
                 raise LedgerError(
                     "INSUFFICIENT_FUNDS",
                     f"insufficient funds on {row['name']}: "
-                    f"balance={row['balance_cents']} delta={delta}",
+                    f"balance={balance} delta={delta}",
                     details={
                         "account": str(row["name"]),
-                        "balance_cents": int(row["balance_cents"]),
+                        "balance_cents": balance,
+                        "delta": delta,
+                    },
+                )
+
+            if delta < 0 and (balance - held + delta) < 0:
+                raise LedgerError(
+                    "INSUFFICIENT_FUNDS",
+                    f"insufficient available funds on {row['name']}: "
+                    f"balance={balance} held={held} delta={delta}",
+                    details={
+                        "account": str(row["name"]),
+                        "balance_cents": balance,
+                        "held_cents": held,
                         "delta": delta,
                     },
                 )
@@ -302,6 +402,7 @@ class Ledger:
         actor: str | None = None,
         metadata: dict[str, Any] | None = None,
         effective_at: str | None = None,
+        reverses_transaction_id: int | None = None,
     ) -> int:
         self._check_balance_policy(lines, account_ids)
 
@@ -310,9 +411,10 @@ class Ledger:
             """
             INSERT INTO transactions (
               description, idempotency_key, request_hash,
-              correlation_id, actor, metadata, effective_at
+              correlation_id, actor, metadata, effective_at,
+              reverses_transaction_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 description,
@@ -322,6 +424,7 @@ class Ledger:
                 actor,
                 metadata_json,
                 effective_at,
+                reverses_transaction_id,
             ),
         )
         tx_id = int(cur.lastrowid)
@@ -506,6 +609,367 @@ class Ledger:
             effective_at=effective_at,
         )
 
+    def reverse(
+        self,
+        tx_id: int,
+        *,
+        description: str | None = None,
+        idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        effective_at: str | None = None,
+    ) -> int:
+        """Post mirror journal lines linked to the original transaction."""
+        orig_tx = self.conn.execute(
+            "SELECT id, reverses_transaction_id FROM transactions WHERE id = ?",
+            (tx_id,),
+        ).fetchone()
+        if orig_tx is None:
+            raise LedgerError(
+                "UNKNOWN_TRANSACTION",
+                f"unknown transaction: {tx_id}",
+                details={"tx_id": tx_id},
+            )
+        if orig_tx["reverses_transaction_id"] is not None:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "cannot reverse a reversal transaction",
+                details={"tx_id": tx_id},
+            )
+
+        rows = self.conn.execute(
+            """
+            SELECT a.name, j.side, j.amount_cents
+            FROM journal_entries j
+            JOIN accounts a ON a.id = j.account_id
+            WHERE j.transaction_id = ?
+            ORDER BY j.seq ASC
+            """,
+            (tx_id,),
+        ).fetchall()
+        if not rows:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                f"transaction {tx_id} has no journal lines",
+                details={"tx_id": tx_id},
+            )
+
+        mirror_lines = [
+            (
+                str(row["name"]),
+                "credit" if row["side"] == "debit" else "debit",
+                int(row["amount_cents"]),
+            )
+            for row in rows
+        ]
+        desc = description or f"Reversal of transaction {tx_id}"
+        request_hash = (
+            self._request_hash(desc, mirror_lines) if idempotency_key else None
+        )
+
+        reversal_row = self.conn.execute(
+            """
+            SELECT id, request_hash
+            FROM transactions
+            WHERE reverses_transaction_id = ?
+            """,
+            (tx_id,),
+        ).fetchone()
+        if reversal_row is not None:
+            if request_hash is not None and reversal_row["request_hash"] == request_hash:
+                return int(reversal_row["id"])
+            raise LedgerError(
+                "ALREADY_REVERSED",
+                f"transaction {tx_id} was already reversed",
+                details={
+                    "tx_id": tx_id,
+                    "reversal_tx_id": int(reversal_row["id"]),
+                },
+            )
+
+        if idempotency_key and request_hash is not None:
+            existing = self._resolve_idempotency(idempotency_key, request_hash)
+            if existing is not None:
+                return existing
+
+        self._validate_lines(mirror_lines)
+        account_ids = self._resolve_account_ids(mirror_lines)
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            reversal_tx_id = self._insert_post(
+                desc,
+                mirror_lines,
+                account_ids,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                correlation_id=correlation_id,
+                actor=actor,
+                metadata=metadata,
+                effective_at=effective_at,
+                reverses_transaction_id=tx_id,
+            )
+            self.conn.commit()
+            return reversal_tx_id
+        except LedgerError:
+            self.conn.rollback()
+            raise
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
+            if idempotency_key and request_hash is not None:
+                existing = self._resolve_idempotency(idempotency_key, request_hash)
+                if existing is not None:
+                    return existing
+            raise LedgerError("DB_CONFLICT", str(exc)) from exc
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError("DB_ERROR", str(exc)) from exc
+
+    def place_hold(
+        self,
+        account_name: str,
+        amount_cents: int,
+        *,
+        idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        """Reserve funds without posting to the journal."""
+        if amount_cents <= 0:
+            raise LedgerError(
+                "INVALID_AMOUNT",
+                "hold amount must be positive",
+            )
+
+        if idempotency_key:
+            existing = self._lookup_hold_idempotency(idempotency_key)
+            if existing is not None:
+                return existing
+
+        account_id = self._account_id_by_name(account_name)
+        if self.available_balance(account_name) < amount_cents:
+            balance = self.balance(account_name)
+            held = self._pending_hold_total(account_id)
+            raise LedgerError(
+                "INSUFFICIENT_FUNDS",
+                f"insufficient available funds on {account_name}: "
+                f"balance={balance} held={held} requested={amount_cents}",
+                details={
+                    "account": account_name,
+                    "balance_cents": balance,
+                    "held_cents": held,
+                    "requested_cents": amount_cents,
+                },
+            )
+
+        metadata_json = json.dumps(metadata, sort_keys=True) if metadata else None
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            cur = self.conn.execute(
+                """
+                INSERT INTO holds (
+                  account_id, amount_cents, idempotency_key,
+                  correlation_id, actor, metadata
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    amount_cents,
+                    idempotency_key,
+                    correlation_id,
+                    actor,
+                    metadata_json,
+                ),
+            )
+            hold_id = int(cur.lastrowid)
+            self.conn.commit()
+            return hold_id
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
+            if idempotency_key:
+                existing = self._lookup_hold_idempotency(idempotency_key)
+                if existing is not None:
+                    return existing
+            raise LedgerError("DB_CONFLICT", str(exc)) from exc
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError("DB_ERROR", str(exc)) from exc
+
+    def capture_hold(
+        self,
+        hold_id: int,
+        to_account: str,
+        description: str,
+        *,
+        idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        effective_at: str | None = None,
+    ) -> int:
+        """Capture a pending hold by posting a transfer and marking the hold captured."""
+        hold_row = self._get_hold_row(hold_id)
+        from_account = str(hold_row["account_name"])
+        amount_cents = int(hold_row["amount_cents"])
+
+        if hold_row["status"] == "captured":
+            capture_tx_id = hold_row["capture_transaction_id"]
+            if capture_tx_id is not None:
+                return int(capture_tx_id)
+            raise LedgerError(
+                "INVALID_HOLD_STATE",
+                f"hold {hold_id} is captured without a transaction",
+                details={"hold_id": hold_id},
+            )
+
+        if hold_row["status"] != "pending":
+            raise LedgerError(
+                "INVALID_HOLD_STATE",
+                f"hold {hold_id} is not pending (status={hold_row['status']})",
+                details={"hold_id": hold_id, "status": str(hold_row["status"])},
+            )
+
+        lines = [
+            (from_account, "credit", amount_cents),
+            (to_account, "debit", amount_cents),
+        ]
+        request_hash = (
+            self._request_hash(description, lines) if idempotency_key else None
+        )
+        if idempotency_key and request_hash is not None:
+            existing = self._resolve_idempotency(idempotency_key, request_hash)
+            if existing is not None:
+                try:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    cur = self.conn.execute(
+                        """
+                        UPDATE holds
+                        SET
+                          status = 'captured',
+                          capture_transaction_id = ?,
+                          updated_at = datetime('now')
+                        WHERE id = ? AND status = 'pending'
+                        """,
+                        (existing, hold_id),
+                    )
+                    if cur.rowcount == 0:
+                        refreshed = self._get_hold_row(hold_id)
+                        if (
+                            refreshed["status"] == "captured"
+                            and int(refreshed["capture_transaction_id"]) == existing
+                        ):
+                            self.conn.rollback()
+                            return existing
+                        raise LedgerError(
+                            "INVALID_HOLD_STATE",
+                            f"hold {hold_id} is not pending",
+                            details={"hold_id": hold_id},
+                        )
+                    self.conn.commit()
+                    return existing
+                except LedgerError:
+                    self.conn.rollback()
+                    raise
+                except sqlite3.Error as exc:
+                    self.conn.rollback()
+                    raise LedgerError("DB_ERROR", str(exc)) from exc
+
+        self._validate_lines(lines)
+        account_ids = self._resolve_account_ids(lines)
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            tx_id = self._insert_post(
+                description,
+                lines,
+                account_ids,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                correlation_id=correlation_id,
+                actor=actor,
+                metadata=metadata,
+                effective_at=effective_at,
+            )
+            cur = self.conn.execute(
+                """
+                UPDATE holds
+                SET
+                  status = 'captured',
+                  capture_transaction_id = ?,
+                  updated_at = datetime('now')
+                WHERE id = ? AND status = 'pending'
+                """,
+                (tx_id, hold_id),
+            )
+            if cur.rowcount == 0:
+                raise LedgerError(
+                    "INVALID_HOLD_STATE",
+                    f"hold {hold_id} is not pending",
+                    details={"hold_id": hold_id},
+                )
+            self.conn.commit()
+            return tx_id
+        except LedgerError:
+            self.conn.rollback()
+            raise
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
+            if idempotency_key and request_hash is not None:
+                existing = self._resolve_idempotency(idempotency_key, request_hash)
+                if existing is not None:
+                    return existing
+            raise LedgerError("DB_CONFLICT", str(exc)) from exc
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError("DB_ERROR", str(exc)) from exc
+
+    def release_hold(self, hold_id: int) -> int:
+        """Release a pending hold without posting to the journal."""
+        hold_row = self._get_hold_row(hold_id)
+        if hold_row["status"] == "released":
+            return hold_id
+        if hold_row["status"] != "pending":
+            raise LedgerError(
+                "INVALID_HOLD_STATE",
+                f"hold {hold_id} is not pending (status={hold_row['status']})",
+                details={"hold_id": hold_id, "status": str(hold_row["status"])},
+            )
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            cur = self.conn.execute(
+                """
+                UPDATE holds
+                SET status = 'released', updated_at = datetime('now')
+                WHERE id = ? AND status = 'pending'
+                """,
+                (hold_id,),
+            )
+            if cur.rowcount == 0:
+                raise LedgerError(
+                    "INVALID_HOLD_STATE",
+                    f"hold {hold_id} is not pending",
+                    details={"hold_id": hold_id},
+                )
+            self.conn.commit()
+            return hold_id
+        except LedgerError:
+            self.conn.rollback()
+            raise
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError("DB_ERROR", str(exc)) from exc
+
+    def get_hold(self, hold_id: int) -> Hold:
+        return self._hold_row_to_hold(self._get_hold_row(hold_id))
+
+    def available_balance(self, account_name: str) -> int:
+        account_id = self._account_id_by_name(account_name)
+        return self.balance(account_name) - self._pending_hold_total(account_id)
+
     def balance(self, account_name: str) -> int:
         row = self.conn.execute(
             """
@@ -558,7 +1022,8 @@ class Ledger:
             """
             SELECT
               id, description, idempotency_key, request_hash,
-              correlation_id, actor, metadata, effective_at, created_at
+              correlation_id, actor, metadata, effective_at,
+              reverses_transaction_id, created_at
             FROM transactions
             WHERE id = ?
             """,
@@ -581,6 +1046,11 @@ class Ledger:
             "actor": row["actor"],
             "metadata": metadata,
             "effective_at": row["effective_at"],
+            "reverses_transaction_id": (
+                int(row["reverses_transaction_id"])
+                if row["reverses_transaction_id"] is not None
+                else None
+            ),
             "created_at": str(row["created_at"]),
         }
 

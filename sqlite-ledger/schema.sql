@@ -20,16 +20,37 @@ CREATE TABLE account_balances (
 
 -- A transaction groups balanced journal lines (double-entry).
 CREATE TABLE transactions (
-  id              INTEGER PRIMARY KEY,
-  description     TEXT NOT NULL,
-  idempotency_key TEXT UNIQUE,
-  request_hash    TEXT,
-  correlation_id  TEXT,
-  actor           TEXT,
-  metadata        TEXT,
-  effective_at    TEXT,
-  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+  id                     INTEGER PRIMARY KEY,
+  description            TEXT NOT NULL,
+  idempotency_key        TEXT UNIQUE,
+  request_hash           TEXT,
+  correlation_id         TEXT,
+  actor                  TEXT,
+  metadata               TEXT,
+  effective_at           TEXT,
+  reverses_transaction_id INTEGER REFERENCES transactions(id),
+  created_at             TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE INDEX idx_transactions_reverses ON transactions(reverses_transaction_id);
+
+-- Pending balance holds (reserve, capture, release) without journal until capture.
+CREATE TABLE holds (
+  id                     INTEGER PRIMARY KEY,
+  account_id             INTEGER NOT NULL REFERENCES accounts(id),
+  amount_cents           INTEGER NOT NULL CHECK (amount_cents > 0),
+  status                 TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'captured', 'released')),
+  idempotency_key        TEXT UNIQUE,
+  correlation_id         TEXT,
+  actor                  TEXT,
+  metadata               TEXT,
+  capture_transaction_id INTEGER REFERENCES transactions(id),
+  created_at             TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at             TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX idx_holds_account_status ON holds(account_id, status);
 
 -- Append-only journal. Each row is one debit OR one credit line.
 CREATE TABLE journal_entries (
