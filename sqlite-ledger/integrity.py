@@ -14,7 +14,12 @@ CHECKS = ("chain", "cache", "balanced", "conservation", "merkle")
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run integrity checks against a SQLite ledger database."
+        description="Run integrity checks against a SQLite ledger database.",
+        epilog=(
+            "Cron example: 15 2 * * * "
+            "/path/to/sqlite-ledger/scripts/integrity-cron.sh "
+            "/path/to/ledger.db >> /var/log/ledger-integrity.log 2>&1"
+        ),
     )
     parser.add_argument(
         "db",

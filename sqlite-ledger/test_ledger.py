@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from ledger import GENESIS_HASH, Ledger, LedgerError, PostRequest
+from migrations import SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -551,6 +552,83 @@ class TestReporting:
         assert exported.startswith("account,account_type,balance_cents\n")
         assert "alice,asset,50" in exported
         assert exported.endswith("TOTAL,,0\n")
+
+
+class TestOperability:
+    def test_fresh_database_has_schema_version(self, ledger: Ledger) -> None:
+        assert ledger.schema_version == SCHEMA_VERSION
+
+    def test_migrate_legacy_database_without_schema_version(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / "legacy.db"
+        ledger = Ledger(db_path)
+        ledger.create_account("world", account_type="world")
+        ledger.create_account("alice")
+        fund(ledger, 25)
+        ledger.conn.execute("DROP TABLE schema_version")
+        ledger.conn.commit()
+        ledger.close()
+
+        upgraded = Ledger(db_path)
+        assert upgraded.schema_version == SCHEMA_VERSION
+        assert upgraded.balance("alice") == 25
+
+    def test_backup_creates_database_copy(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "ledger.db"
+        backup_path = tmp_path / "backup.db"
+        ledger = Ledger(db_path)
+        ledger.create_account("world", account_type="world")
+        ledger.create_account("alice")
+        fund(ledger, 40)
+
+        ledger.backup(backup_path)
+        ledger.close()
+
+        restored = Ledger(backup_path)
+        assert restored.balance("alice") == 40
+        restored.close()
+
+    def test_rebuild_balances_from_journal_repairs_cache(
+        self, ledger: Ledger
+    ) -> None:
+        fund(ledger, 100)
+        ledger.transfer("pay", "alice", "bob", 20)
+
+        ledger.conn.execute(
+            """
+            UPDATE account_balances
+            SET balance_cents = 0
+            WHERE account_id = (
+              SELECT id FROM accounts WHERE name = 'alice'
+            )
+            """
+        )
+        ledger.conn.commit()
+
+        with pytest.raises(LedgerError, match="balance cache mismatch"):
+            ledger.verify_cache()
+
+        updated = ledger.rebuild_balances_from_journal()
+        assert updated == 3
+        ledger.verify_cache()
+        assert ledger.balance("alice") == 80
+
+    def test_export_merkle_anchor_writes_json(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "ledger.db"
+        anchor_path = tmp_path / "anchor.json"
+        ledger = Ledger(db_path)
+        ledger.create_account("world", account_type="world")
+        ledger.create_account("alice")
+        fund(ledger, 50)
+        ledger.build_merkle_batches(batch_size=2, include_partial=True)
+
+        anchor = ledger.export_merkle_anchor(anchor_path)
+
+        payload = json.loads(anchor_path.read_text(encoding="utf-8"))
+        assert payload["merkle_root"] == anchor.merkle_root
+        assert payload["schema_version"] == SCHEMA_VERSION
+        assert anchor.to_seq >= anchor.from_seq
 
 
 class TestBalanceCache:

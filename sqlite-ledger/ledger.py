@@ -8,8 +8,11 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+
+from migrations import SCHEMA_VERSION, ensure_schema, get_schema_version
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 GENESIS_HASH = "0" * 64
@@ -94,6 +97,16 @@ class TrialBalanceReport:
     total_cents: int
 
 
+@dataclass(frozen=True)
+class MerkleAnchor:
+    exported_at: str
+    batch_id: int
+    from_seq: int
+    to_seq: int
+    merkle_root: str
+    built_at: str
+
+
 class PostRequest(NamedTuple):
     description: str
     lines: list[tuple[str, str, int]]
@@ -106,14 +119,16 @@ class PostRequest(NamedTuple):
 
 class Ledger:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
-        self.conn = sqlite3.connect(db_path)
+        self.db_path = Path(db_path)
+        self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self._configure_connection()
-        if not self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'"
-        ).fetchone():
-            self.conn.executescript(SCHEMA)
-            self._configure_connection()
+        ensure_schema(self.conn, SCHEMA)
+        self._configure_connection()
+
+    @property
+    def schema_version(self) -> int:
+        return get_schema_version(self.conn)
 
     def _configure_connection(self) -> None:
         self.conn.execute("PRAGMA foreign_keys = ON")
@@ -1193,6 +1208,117 @@ class Ledger:
             f"unsupported export format: {format}",
             details={"format": format},
         )
+
+    def backup(self, dest_path: str | Path) -> Path:
+        """Copy the database to dest_path using SQLite VACUUM INTO."""
+        if str(self.db_path) == ":memory:":
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "cannot backup an in-memory database",
+            )
+
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest.unlink()
+
+        escaped = str(dest.resolve()).replace("'", "''")
+        try:
+            self.conn.execute(f"VACUUM INTO '{escaped}'")
+        except sqlite3.Error as exc:
+            raise LedgerError(
+                "BACKUP_FAILED",
+                f"backup failed: {exc}",
+                details={"dest": str(dest)},
+            ) from exc
+
+        return dest
+
+    def rebuild_balances_from_journal(self) -> int:
+        """Rebuild account_balances from the journal. Returns rows updated."""
+        rows = self.conn.execute(
+            """
+            SELECT
+              a.id AS account_id,
+              COALESCE(SUM(
+                CASE
+                  WHEN j.side = 'debit' THEN j.amount_cents
+                  ELSE -j.amount_cents
+                END
+              ), 0) AS balance_cents,
+              COALESCE(MAX(j.seq), 0) AS journal_seq
+            FROM accounts a
+            LEFT JOIN journal_entries j ON j.account_id = a.id
+            GROUP BY a.id
+            """
+        ).fetchall()
+
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for row in rows:
+                self.conn.execute(
+                    """
+                    UPDATE account_balances
+                    SET
+                      balance_cents = ?,
+                      journal_seq = ?,
+                      updated_at = datetime('now')
+                    WHERE account_id = ?
+                    """,
+                    (
+                        int(row["balance_cents"]),
+                        int(row["journal_seq"]),
+                        int(row["account_id"]),
+                    ),
+                )
+            self.conn.commit()
+            return len(rows)
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise LedgerError("DB_ERROR", str(exc)) from exc
+
+    def export_merkle_anchor(self, dest_path: str | Path) -> MerkleAnchor:
+        """Write the latest Merkle batch root to an external JSON anchor file."""
+        batches = self.list_merkle_batches()
+        if not batches:
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "no merkle batches to anchor",
+            )
+
+        latest = batches[-1]
+        exported_at = (
+            datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        )
+        anchor = MerkleAnchor(
+            exported_at=exported_at,
+            batch_id=latest.id,
+            from_seq=latest.from_seq,
+            to_seq=latest.to_seq,
+            merkle_root=latest.merkle_root,
+            built_at=latest.built_at,
+        )
+
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(
+            json.dumps(
+                {
+                    "exported_at": anchor.exported_at,
+                    "batch_id": anchor.batch_id,
+                    "from_seq": anchor.from_seq,
+                    "to_seq": anchor.to_seq,
+                    "merkle_root": anchor.merkle_root,
+                    "built_at": anchor.built_at,
+                    "schema_version": self.schema_version,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return anchor
 
     def balance(self, account_name: str) -> int:
         row = self.conn.execute(

@@ -122,3 +122,11 @@ BEFORE DELETE ON merkle_batches
 BEGIN
   SELECT RAISE(ABORT, 'merkle_batches is append-only');
 END;
+
+-- Schema version (singleton row). Fresh installs start at version 10.
+CREATE TABLE schema_version (
+  id      INTEGER PRIMARY KEY CHECK (id = 1),
+  version INTEGER NOT NULL
+);
+
+INSERT INTO schema_version (id, version) VALUES (1, 10);
