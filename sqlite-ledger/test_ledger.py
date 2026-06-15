@@ -217,12 +217,111 @@ class TestIdempotency:
             "pay", "alice", "bob", 25, idempotency_key="xfer-001"
         )
         tx2 = ledger.transfer(
-            "pay retry", "alice", "bob", 25, idempotency_key="xfer-001"
+            "pay", "alice", "bob", 25, idempotency_key="xfer-001"
         )
 
         assert tx1 == tx2
         assert ledger.balance("alice") == 75
         assert ledger.balance("bob") == 25
+
+    def test_idempotency_conflict_on_payload_mismatch(self, ledger: Ledger) -> None:
+        fund(ledger, 100, idempotency_key="fund-001")
+
+        with pytest.raises(LedgerError, match="already used with different payload") as exc:
+            fund(ledger, 200, idempotency_key="fund-001")
+
+        assert exc.value.code == "IDEMPOTENCY_CONFLICT"
+        assert ledger.balance("alice") == 100
+
+    def test_post_many_idempotency_conflict_rolls_back(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+
+        with pytest.raises(LedgerError, match="already used with different payload"):
+            ledger.post_many(
+                [
+                    PostRequest(
+                        "pay",
+                        [("alice", "credit", 10), ("bob", "debit", 10)],
+                        "batch-conflict",
+                    ),
+                    PostRequest(
+                        "pay retry",
+                        [("alice", "credit", 20), ("bob", "debit", 20)],
+                        "batch-conflict",
+                    ),
+                ]
+            )
+
+        assert ledger.balance("alice") == 100
+        assert ledger.balance("bob") == 0
+
+
+class TestTransactionMetadata:
+    def test_metadata_persisted_on_post(self, ledger: Ledger) -> None:
+        tx_id = ledger.post(
+            "fund",
+            [
+                ("world", "credit", 100),
+                ("alice", "debit", 100),
+            ],
+            idempotency_key="fund-meta-001",
+            correlation_id="corr-123",
+            actor="system",
+            metadata={"source": "test", "amount_usd": 1.0},
+            effective_at="2026-06-15T12:00:00Z",
+        )
+
+        tx = ledger.get_transaction(tx_id)
+
+        assert tx["idempotency_key"] == "fund-meta-001"
+        assert tx["request_hash"] == Ledger._request_hash(
+            "fund",
+            [("world", "credit", 100), ("alice", "debit", 100)],
+        )
+        assert tx["correlation_id"] == "corr-123"
+        assert tx["actor"] == "system"
+        assert tx["metadata"] == {"amount_usd": 1.0, "source": "test"}
+        assert tx["effective_at"] == "2026-06-15T12:00:00Z"
+
+    def test_post_many_persists_metadata(self, ledger: Ledger) -> None:
+        fund(ledger, 100)
+        tx_ids = ledger.post_many(
+            [
+                PostRequest(
+                    "pay",
+                    [("alice", "credit", 10), ("bob", "debit", 10)],
+                    idempotency_key="meta-batch-1",
+                    correlation_id="corr-a",
+                    actor="alice",
+                    metadata={"memo": "coffee"},
+                ),
+            ]
+        )
+
+        tx = ledger.get_transaction(tx_ids[0])
+        assert tx["correlation_id"] == "corr-a"
+        assert tx["actor"] == "alice"
+        assert tx["metadata"] == {"memo": "coffee"}
+
+
+class TestStructuredErrors:
+    def test_insufficient_funds_has_error_code(self, ledger: Ledger) -> None:
+        fund(ledger, 50)
+
+        with pytest.raises(LedgerError, match="insufficient funds on alice") as exc:
+            ledger.transfer("pay", "alice", "bob", 60)
+
+        assert exc.value.code == "INSUFFICIENT_FUNDS"
+        assert exc.value.details["account"] == "alice"
+
+    def test_unknown_account_has_error_code(self, ledger: Ledger) -> None:
+        with pytest.raises(LedgerError, match="unknown account") as exc:
+            ledger.post(
+                "bad",
+                [("ghost", "debit", 10), ("bob", "credit", 10)],
+            )
+
+        assert exc.value.code == "UNKNOWN_ACCOUNT"
 
 
 class TestBalanceCache:

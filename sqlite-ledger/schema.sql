@@ -23,6 +23,11 @@ CREATE TABLE transactions (
   id              INTEGER PRIMARY KEY,
   description     TEXT NOT NULL,
   idempotency_key TEXT UNIQUE,
+  request_hash    TEXT,
+  correlation_id  TEXT,
+  actor           TEXT,
+  metadata        TEXT,
+  effective_at    TEXT,
   created_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

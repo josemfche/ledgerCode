@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 GENESIS_HASH = "0" * 64
@@ -20,7 +21,17 @@ NO_OVERDRAFT_TYPES = frozenset(
 
 
 class LedgerError(Exception):
-    pass
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.code = code
+        self.message = message
+        self.details = details or {}
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -42,6 +53,10 @@ class PostRequest(NamedTuple):
     description: str
     lines: list[tuple[str, str, int]]
     idempotency_key: str | None = None
+    correlation_id: str | None = None
+    actor: str | None = None
+    metadata: dict[str, Any] | None = None
+    effective_at: str | None = None
 
 
 class Ledger:
@@ -88,7 +103,10 @@ class Ledger:
     @classmethod
     def _merkle_root(cls, leaf_hashes: list[str]) -> str:
         if not leaf_hashes:
-            raise LedgerError("cannot build merkle root from empty leaves")
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "cannot build merkle root from empty leaves",
+            )
 
         layer = leaf_hashes[:]
         while len(layer) > 1:
@@ -100,12 +118,44 @@ class Ledger:
             ]
         return layer[0]
 
-    def _lookup_idempotency(self, idempotency_key: str) -> int | None:
-        row = self.conn.execute(
-            "SELECT id FROM transactions WHERE idempotency_key = ?",
+    @staticmethod
+    def _request_hash(description: str, lines: list[tuple[str, str, int]]) -> str:
+        payload = description + "|" + "|".join(
+            f"{name}:{side}:{amount}" for name, side, amount in lines
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def _lookup_idempotent_transaction(self, idempotency_key: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            """
+            SELECT id, request_hash
+            FROM transactions
+            WHERE idempotency_key = ?
+            """,
             (idempotency_key,),
         ).fetchone()
-        return int(row["id"]) if row else None
+
+    def _resolve_idempotency(
+        self,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> int | None:
+        row = self._lookup_idempotent_transaction(idempotency_key)
+        if row is None:
+            return None
+
+        stored_hash = row["request_hash"]
+        if stored_hash != request_hash:
+            raise LedgerError(
+                "IDEMPOTENCY_CONFLICT",
+                f"idempotency key {idempotency_key!r} already used with different payload",
+                details={
+                    "idempotency_key": idempotency_key,
+                    "existing_tx_id": int(row["id"]),
+                },
+            )
+
+        return int(row["id"])
 
     def _chain_tip(self) -> tuple[int, str]:
         row = self.conn.execute(
@@ -152,9 +202,12 @@ class Ledger:
         account_ids: dict[str, int] = {}
         for name, side, amount in lines:
             if side not in ("debit", "credit"):
-                raise LedgerError(f"invalid side: {side}")
+                raise LedgerError("INVALID_SIDE", f"invalid side: {side}")
             if amount <= 0:
-                raise LedgerError("line amounts must be positive")
+                raise LedgerError(
+                    "INVALID_AMOUNT",
+                    "line amounts must be positive",
+                )
 
             if name not in account_ids:
                 row = self.conn.execute(
@@ -162,24 +215,36 @@ class Ledger:
                     (name,),
                 ).fetchone()
                 if row is None:
-                    raise LedgerError(f"unknown account: {name}")
+                    raise LedgerError(
+                        "UNKNOWN_ACCOUNT",
+                        f"unknown account: {name}",
+                        details={"account": name},
+                    )
                 account_ids[name] = int(row["id"])
         return account_ids
 
     def _validate_lines(self, lines: list[tuple[str, str, int]]) -> None:
         if len(lines) < 2:
-            raise LedgerError("a transaction needs at least two lines")
+            raise LedgerError(
+                "INVALID_TRANSACTION",
+                "a transaction needs at least two lines",
+            )
 
         debit_total = sum(amount for _, side, amount in lines if side == "debit")
         credit_total = sum(amount for _, side, amount in lines if side == "credit")
 
         if debit_total != credit_total:
             raise LedgerError(
-                f"unbalanced transaction: debits={debit_total} credits={credit_total}"
+                "UNBALANCED_TRANSACTION",
+                f"unbalanced transaction: debits={debit_total} credits={credit_total}",
+                details={"debits": debit_total, "credits": credit_total},
             )
 
         if debit_total <= 0:
-            raise LedgerError("transaction amount must be positive")
+            raise LedgerError(
+                "INVALID_TRANSACTION",
+                "transaction amount must be positive",
+            )
 
     def _check_balance_policy(
         self,
@@ -203,7 +268,10 @@ class Ledger:
                 (account_id,),
             ).fetchone()
             if row is None:
-                raise LedgerError(f"missing balance row for account_id={account_id}")
+                raise LedgerError(
+                    "INTERNAL_ERROR",
+                    f"missing balance row for account_id={account_id}",
+                )
 
             account_type = str(row["account_type"])
             if account_type not in NO_OVERDRAFT_TYPES:
@@ -212,8 +280,14 @@ class Ledger:
             projected = int(row["balance_cents"]) + delta
             if projected < 0:
                 raise LedgerError(
+                    "INSUFFICIENT_FUNDS",
                     f"insufficient funds on {row['name']}: "
-                    f"balance={row['balance_cents']} delta={delta}"
+                    f"balance={row['balance_cents']} delta={delta}",
+                    details={
+                        "account": str(row["name"]),
+                        "balance_cents": int(row["balance_cents"]),
+                        "delta": delta,
+                    },
                 )
 
     def _insert_post(
@@ -221,16 +295,34 @@ class Ledger:
         description: str,
         lines: list[tuple[str, str, int]],
         account_ids: dict[str, int],
+        *,
         idempotency_key: str | None,
+        request_hash: str | None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        effective_at: str | None = None,
     ) -> int:
         self._check_balance_policy(lines, account_ids)
 
+        metadata_json = json.dumps(metadata, sort_keys=True) if metadata else None
         cur = self.conn.execute(
             """
-            INSERT INTO transactions (description, idempotency_key)
-            VALUES (?, ?)
+            INSERT INTO transactions (
+              description, idempotency_key, request_hash,
+              correlation_id, actor, metadata, effective_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (description, idempotency_key),
+            (
+                description,
+                idempotency_key,
+                request_hash,
+                correlation_id,
+                actor,
+                metadata_json,
+                effective_at,
+            ),
         )
         tx_id = int(cur.lastrowid)
 
@@ -258,7 +350,11 @@ class Ledger:
 
     def create_account(self, name: str, *, account_type: str = "asset") -> int:
         if account_type not in ACCOUNT_TYPES:
-            raise LedgerError(f"invalid account_type: {account_type}")
+            raise LedgerError(
+                "INVALID_ACCOUNT_TYPE",
+                f"invalid account_type: {account_type}",
+                details={"account_type": account_type},
+            )
 
         try:
             cur = self.conn.execute(
@@ -274,7 +370,7 @@ class Ledger:
             return account_id
         except sqlite3.Error as exc:
             self.conn.rollback()
-            raise LedgerError(str(exc)) from exc
+            raise LedgerError("DB_ERROR", str(exc)) from exc
 
     def post(
         self,
@@ -282,6 +378,10 @@ class Ledger:
         lines: list[tuple[str, str, int]],
         *,
         idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        effective_at: str | None = None,
     ) -> int:
         """
         Post a balanced double-entry transaction.
@@ -289,8 +389,11 @@ class Ledger:
         lines: list of (account_name, side, amount_cents)
                side is 'debit' or 'credit'
         """
-        if idempotency_key:
-            existing = self._lookup_idempotency(idempotency_key)
+        request_hash = (
+            self._request_hash(description, lines) if idempotency_key else None
+        )
+        if idempotency_key and request_hash is not None:
+            existing = self._resolve_idempotency(idempotency_key, request_hash)
             if existing is not None:
                 return existing
 
@@ -300,7 +403,15 @@ class Ledger:
         try:
             self.conn.execute("BEGIN IMMEDIATE")
             tx_id = self._insert_post(
-                description, lines, account_ids, idempotency_key
+                description,
+                lines,
+                account_ids,
+                idempotency_key=idempotency_key,
+                request_hash=request_hash,
+                correlation_id=correlation_id,
+                actor=actor,
+                metadata=metadata,
+                effective_at=effective_at,
             )
             self.conn.commit()
             return tx_id
@@ -309,14 +420,14 @@ class Ledger:
             raise
         except sqlite3.IntegrityError as exc:
             self.conn.rollback()
-            if idempotency_key:
-                existing = self._lookup_idempotency(idempotency_key)
+            if idempotency_key and request_hash is not None:
+                existing = self._resolve_idempotency(idempotency_key, request_hash)
                 if existing is not None:
                     return existing
-            raise LedgerError(str(exc)) from exc
+            raise LedgerError("DB_CONFLICT", str(exc)) from exc
         except sqlite3.Error as exc:
             self.conn.rollback()
-            raise LedgerError(str(exc)) from exc
+            raise LedgerError("DB_ERROR", str(exc)) from exc
 
     def post_many(self, items: list[PostRequest]) -> list[int]:
         """Post multiple transactions in a single SQLite transaction."""
@@ -327,8 +438,15 @@ class Ledger:
         try:
             self.conn.execute("BEGIN IMMEDIATE")
             for item in items:
-                if item.idempotency_key:
-                    existing = self._lookup_idempotency(item.idempotency_key)
+                request_hash = (
+                    self._request_hash(item.description, item.lines)
+                    if item.idempotency_key
+                    else None
+                )
+                if item.idempotency_key and request_hash is not None:
+                    existing = self._resolve_idempotency(
+                        item.idempotency_key, request_hash
+                    )
                     if existing is not None:
                         tx_ids.append(existing)
                         continue
@@ -340,7 +458,12 @@ class Ledger:
                         item.description,
                         item.lines,
                         account_ids,
-                        item.idempotency_key,
+                        idempotency_key=item.idempotency_key,
+                        request_hash=request_hash,
+                        correlation_id=item.correlation_id,
+                        actor=item.actor,
+                        metadata=item.metadata,
+                        effective_at=item.effective_at,
                     )
                 )
 
@@ -351,10 +474,10 @@ class Ledger:
             raise
         except sqlite3.IntegrityError as exc:
             self.conn.rollback()
-            raise LedgerError(str(exc)) from exc
+            raise LedgerError("DB_CONFLICT", str(exc)) from exc
         except sqlite3.Error as exc:
             self.conn.rollback()
-            raise LedgerError(str(exc)) from exc
+            raise LedgerError("DB_ERROR", str(exc)) from exc
 
     def transfer(
         self,
@@ -364,6 +487,10 @@ class Ledger:
         amount_cents: int,
         *,
         idempotency_key: str | None = None,
+        correlation_id: str | None = None,
+        actor: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        effective_at: str | None = None,
     ) -> int:
         """Move money: debit destination, credit source."""
         return self.post(
@@ -373,6 +500,10 @@ class Ledger:
                 (to_account, "debit", amount_cents),
             ],
             idempotency_key=idempotency_key,
+            correlation_id=correlation_id,
+            actor=actor,
+            metadata=metadata,
+            effective_at=effective_at,
         )
 
     def balance(self, account_name: str) -> int:
@@ -387,7 +518,11 @@ class Ledger:
         ).fetchone()
 
         if row is None:
-            raise LedgerError(f"unknown account: {account_name}")
+            raise LedgerError(
+                "UNKNOWN_ACCOUNT",
+                f"unknown account: {account_name}",
+                details={"account": account_name},
+            )
 
         return int(row["balance_cents"])
 
@@ -410,9 +545,44 @@ class Ledger:
         ).fetchone()
 
         if row is None:
-            raise LedgerError(f"unknown account: {account_name}")
+            raise LedgerError(
+                "UNKNOWN_ACCOUNT",
+                f"unknown account: {account_name}",
+                details={"account": account_name},
+            )
 
         return int(row["balance_cents"])
+
+    def get_transaction(self, tx_id: int) -> dict[str, Any]:
+        row = self.conn.execute(
+            """
+            SELECT
+              id, description, idempotency_key, request_hash,
+              correlation_id, actor, metadata, effective_at, created_at
+            FROM transactions
+            WHERE id = ?
+            """,
+            (tx_id,),
+        ).fetchone()
+        if row is None:
+            raise LedgerError(
+                "UNKNOWN_TRANSACTION",
+                f"unknown transaction: {tx_id}",
+                details={"tx_id": tx_id},
+            )
+
+        metadata = json.loads(row["metadata"]) if row["metadata"] else None
+        return {
+            "id": int(row["id"]),
+            "description": str(row["description"]),
+            "idempotency_key": row["idempotency_key"],
+            "request_hash": row["request_hash"],
+            "correlation_id": row["correlation_id"],
+            "actor": row["actor"],
+            "metadata": metadata,
+            "effective_at": row["effective_at"],
+            "created_at": str(row["created_at"]),
+        }
 
     def all_balances(self) -> list[AccountBalance]:
         rows = self.conn.execute(
@@ -442,7 +612,8 @@ class Ledger:
         for row in rows:
             if row["prev_hash"] != expected_prev:
                 raise LedgerError(
-                    f"hash chain broken at seq {row['seq']}: prev_hash mismatch"
+                    "INTEGRITY_ERROR",
+                    f"hash chain broken at seq {row['seq']}: prev_hash mismatch",
                 )
 
             recomputed = self._entry_hash(
@@ -455,7 +626,8 @@ class Ledger:
             )
             if recomputed != row["entry_hash"]:
                 raise LedgerError(
-                    f"hash chain broken at seq {row['seq']}: entry_hash mismatch"
+                    "INTEGRITY_ERROR",
+                    f"hash chain broken at seq {row['seq']}: entry_hash mismatch",
                 )
 
             expected_prev = str(row["entry_hash"])
@@ -482,8 +654,9 @@ class Ledger:
         for row in rows:
             if int(row["cached"]) != int(row["from_journal"]):
                 raise LedgerError(
+                    "INTEGRITY_ERROR",
                     f"balance cache mismatch for {row['name']}: "
-                    f"cache={row['cached']} journal={row['from_journal']}"
+                    f"cache={row['cached']} journal={row['from_journal']}",
                 )
 
     def verify_balanced(self) -> None:
@@ -501,12 +674,18 @@ class Ledger:
 
         if rows:
             tx_id = int(rows[0]["transaction_id"])
-            raise LedgerError(f"unbalanced transaction in journal: tx_id={tx_id}")
+            raise LedgerError(
+                "INTEGRITY_ERROR",
+                f"unbalanced transaction in journal: tx_id={tx_id}",
+            )
 
     def verify_conservation(self) -> None:
         total = sum(account.balance_cents for account in self.all_balances())
         if total != 0:
-            raise LedgerError(f"balances do not sum to zero: total={total}")
+            raise LedgerError(
+                "INTEGRITY_ERROR",
+                f"balances do not sum to zero: total={total}",
+            )
 
     def _entry_hashes_for_range(self, from_seq: int, to_seq: int) -> list[str]:
         rows = self.conn.execute(
@@ -520,13 +699,17 @@ class Ledger:
         ).fetchall()
 
         if not rows:
-            raise LedgerError(f"no journal entries for seq {from_seq}..{to_seq}")
+            raise LedgerError(
+                "INTEGRITY_ERROR",
+                f"no journal entries for seq {from_seq}..{to_seq}",
+            )
 
         hashes = [str(row["entry_hash"]) for row in rows]
         expected_count = to_seq - from_seq + 1
         if len(hashes) != expected_count:
             raise LedgerError(
-                f"missing journal entries in seq range {from_seq}..{to_seq}"
+                "INTEGRITY_ERROR",
+                f"missing journal entries in seq range {from_seq}..{to_seq}",
             )
         return hashes
 
@@ -537,7 +720,10 @@ class Ledger:
         include_partial: bool = False,
     ) -> int:
         if batch_size <= 0:
-            raise LedgerError("batch_size must be positive")
+            raise LedgerError(
+                "INVALID_REQUEST",
+                "batch_size must be positive",
+            )
 
         batches_created = 0
         while True:
@@ -602,8 +788,9 @@ class Ledger:
             recomputed = self._merkle_root(leaf_hashes)
             if recomputed != batch.merkle_root:
                 raise LedgerError(
+                    "INTEGRITY_ERROR",
                     f"merkle batch {batch.id} root mismatch for "
-                    f"seq {batch.from_seq}..{batch.to_seq}"
+                    f"seq {batch.from_seq}..{batch.to_seq}",
                 )
 
     def merkle_proof(self, seq: int) -> tuple[str, list[tuple[str, str]]]:
@@ -619,14 +806,20 @@ class Ledger:
         ).fetchone()
 
         if batch_row is None:
-            raise LedgerError(f"seq {seq} is not covered by any merkle batch")
+            raise LedgerError(
+                "INTEGRITY_ERROR",
+                f"seq {seq} is not covered by any merkle batch",
+            )
 
         from_seq = int(batch_row["from_seq"])
         to_seq = int(batch_row["to_seq"])
         leaf_hashes = self._entry_hashes_for_range(from_seq, to_seq)
         index = seq - from_seq
         if index < 0 or index >= len(leaf_hashes):
-            raise LedgerError(f"seq {seq} is outside batch range")
+            raise LedgerError(
+                "INTEGRITY_ERROR",
+                f"seq {seq} is outside batch range",
+            )
 
         proof: list[tuple[str, str]] = []
         layer = leaf_hashes[:]
