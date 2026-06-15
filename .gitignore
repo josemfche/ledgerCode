@@ -1,0 +1,10 @@
+# Cloned reference repos (clone locally with ledgers.md links)
+tigerbeetle/
+ledger/
+fabric/
+bookkeeper/
+
+# Python / SQLite artifacts
+__pycache__/
+*.py[cod]
+*.db
